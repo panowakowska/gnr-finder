@@ -1,0 +1,33 @@
+# Rust build output
+target/
+# Python
+__pycache__/
+*.pyc
+.venv/
+# Built programs, distributions, caches
+*.exe
+_dist_cache/
+GNR Finder distribution/
+*.zip
+# Map images and large caches (kept on the laptop / project test-data, not in git)
+*.tif
+*.tiff
+*.tif.view
+*.npz
+*.npy
+map_preview.png
+debug_markers.png
+crops/
+ml_check/
+_previous_brightness/
+# Backups and scratch runs
+backup_before_*/
+_run_*/
+_dev_test_*/
+_speedup_work/
+_test_*/
+_cloud_upload/
+Thumbs.db
+# Build/run status files
+*_done.txt
+*_log.txt
