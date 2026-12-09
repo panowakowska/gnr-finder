@@ -1423,8 +1423,30 @@ def render_before_aligned(A, B, pairs_of, corr_of, out, args):
     ra = argparse.Namespace(scale=s, blend="feather", trim_um=1.0, pixel_um=A.pix, blend_power=None, fov_um=A.W * A.pix,
                             step_um=A.info.get("step_um", 200.0), step_y_um=A.info.get("step_y_um", A.info.get("step_um", 200.0)), seam_um=2.0, subpixel=False)
     tif = out / "before_aligned.tif"
-    mm, *_ = ss.render(A.paths, A.P[:, 0], A.P[:, 1], A.W, A.H, ra, tif, None, None, None, None,
-                       loader=lambda i: compose_before(A, i, B, pairs_of[i], corr_of[i], (A.H, A.W)))
+    whole = getattr(args, "corr_whole", {}) or {}
+    n_filled = [0]
+
+    def loader(i):
+        img, w = compose_before(A, i, B, pairs_of[i], corr_of[i], (A.H, A.W))
+        # Pairs left out by the match check leave black windows in the map. For the VIEW only, fill the parts that no
+        # verified before picture covers with the left-out pictures at their whole-map placement (usually a few um
+        # off at most, and mostly where there is too little structure to check). The GNR search does not use these
+        # pixels: lines there still count as not checked against the before map.
+        fb_corr = {j: whole[(i, j)] for j in pairs_of[i] if corr_of[i].get(j) is None and (i, j) in whole}
+        if fb_corr and float(w.min()) < 1.0:
+            fb, fw = compose_before(A, i, B, list(fb_corr), fb_corr, (A.H, A.W))
+            gap = (1.0 - w) * fw
+            if float(gap.max()) > 0:
+                n_filled[0] += 1
+                img = img * w + fb * gap
+                w = w + gap
+                img = np.where(w > 1e-3, img / np.maximum(w, 1e-3), 0).astype(np.float32)
+                w = np.clip(w, 0, 1).astype(np.float32)
+        return img, w
+
+    mm, *_ = ss.render(A.paths, A.P[:, 0], A.P[:, 1], A.W, A.H, ra, tif, None, None, None, None, loader=loader)
+    if n_filled[0]:
+        print(f"  {n_filled[0]} after pictures: gaps of left-out before pictures filled at the whole-map placement (view only)")
     full_shape = mm.shape
     del mm
     crop = (cx0, cy0, cx0 + mw, cy0 + mh) if (cx0, cy0) != (0, 0) or full_shape != (mh, mw) else None
@@ -1881,8 +1903,12 @@ def main(argv=None):
     fixes_csv = out / "pair_fixes.csv"
     args.pair_fix = {}
 
+    args.corr_whole = {}
+
     def apply_pair_fixes():
         for (i, j), c in args.pair_fix.items():
+            if c is None and (i, j) not in args.corr_whole and corr_of[i].get(j) is not None:
+                args.corr_whole[(i, j)] = corr_of[i][j]     # kept to fill holes in before_aligned.tif (display only)
             corr_of[i][j] = c
 
     if args.render_only:   # map quality changed: new mosaic coordinates for the candidates + new aligned before map
