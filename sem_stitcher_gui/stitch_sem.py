@@ -1129,55 +1129,89 @@ def render(paths, px, py, W, H, a, out_tif, window=None, gains=None, flat_up=Non
     xs_n = ((np.arange(sw) + 0.5) / sw - 0.5).astype(np.float32)
     ys_n = ((np.arange(sh) + 0.5) / sh - 0.5).astype(np.float32)
     strip = 1024
-    for y0 in range(wy0, wy1, strip):
-        y1 = min(wy1, y0 + strip)
-        acc = np.zeros((y1 - y0, out_w), np.float32)
-        wsum = np.zeros_like(acc)
-        for i in np.nonzero((iy < y1) & (iy + sh + 1 > y0) & (ix < wx1) & (ix + sw + 1 > wx0))[0]:
-            msk = None
-            sm = small_of(paths[i]) if loader is None else None
-            if sm is not None and sm.shape == (sh, sw):     # overview scale: the 1/4-size copy is exactly this
-                img = sm if flat_up is None else sm / cv2.resize(flat_up, (sw, sh), interpolation=cv2.INTER_AREA)
-            elif loader is None:
-                img = load_gray(paths[i])
-            else:   # custom source (e.g. the aligned "before" content for this tile) + validity mask
-                img, msk = loader(i)
-            if flat_up is not None and sm is None:
-                img = img / flat_up
-            if s != 1.0 and img.shape != (sh, sw):
-                img = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
-                if msk is not None:
-                    msk = cv2.resize(msk, (sw, sh), interpolation=cv2.INTER_AREA)
-            if gains is not None:
-                g_ = gains[i].astype(np.float32)
-                img = img * g_[0] + g_[1] + g_[2] * xs_n[None, :] + g_[3] * ys_n[:, None]
-            fe_i = fe if msk is None else (fe * np.clip(msk, 0, 1)).astype(np.float32)
-            if a.subpixel and (frx[i] > 0.01 or fry[i] > 0.01):
-                M = np.float32([[1, 0, frx[i]], [0, 1, fry[i]]])
-                wp = cv2.warpAffine(cv2.merge([img, fe_i, ones]), M, (sw + 1, sh + 1), flags=cv2.INTER_CUBIC,
-                                    borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-                tile, wgt = wp[..., 0] / np.maximum(wp[..., 2], 0.05), np.maximum(wp[..., 1], 0)
-                th_, tw_ = sh + 1, sw + 1
-            else:
-                tile, wgt, th_, tw_ = img, fe_i, sh, sw
-            ty0, ty1 = max(y0, iy[i]), min(y1, iy[i] + th_)
-            tx0, tx1 = max(wx0, ix[i]), min(wx1, ix[i] + tw_)
-            if ty1 <= ty0 or tx1 <= tx0:
-                continue
-            t = tile[ty0 - iy[i]:ty1 - iy[i], tx0 - ix[i]:tx1 - ix[i]]
-            w = wgt[ty0 - iy[i]:ty1 - iy[i], tx0 - ix[i]:tx1 - ix[i]]
-            sl = (slice(ty0 - y0, ty1 - y0), slice(tx0 - wx0, tx1 - wx0))
-            if a.blend == "max":
-                acc[sl] = np.maximum(acc[sl], t)
-                wsum[sl] = 1
-            else:
-                acc[sl] += t * w
-                wsum[sl] += w
-        res = np.where(wsum > 0, acc / np.maximum(wsum, 1e-30), 0)
-        if contrast is not None:
-            res = np.where(wsum > 0, (res - contrast[0]) / (contrast[1] - contrast[0]), 0)
-        mm[y0 - wy0:y1 - wy0] = np.clip(res * 255, 0, 255).astype(np.uint8)
-        print(f"  rendered {y1 - wy0}/{out_h}", end="\r", flush=True)
+
+    def prepare(i):
+        """Picture i ready to be added: (picture, weight, height, width) - independent of the strip."""
+        msk = None
+        sm = small_of(paths[i]) if loader is None else None
+        if sm is not None and sm.shape == (sh, sw):     # overview scale: the 1/4-size copy is exactly this
+            img = sm if flat_up is None else sm / cv2.resize(flat_up, (sw, sh), interpolation=cv2.INTER_AREA)
+        elif loader is None:
+            img = load_gray(paths[i])
+        else:   # custom source (e.g. the aligned "before" content for this tile) + validity mask
+            img, msk = loader(i)
+        if flat_up is not None and sm is None:
+            img = img / flat_up
+        if s != 1.0 and img.shape != (sh, sw):
+            img = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
+            if msk is not None:
+                msk = cv2.resize(msk, (sw, sh), interpolation=cv2.INTER_AREA)
+        if gains is not None:
+            g_ = gains[i].astype(np.float32)
+            img = img * g_[0] + g_[1] + g_[2] * xs_n[None, :] + g_[3] * ys_n[:, None]
+        fe_i = fe if msk is None else (fe * np.clip(msk, 0, 1)).astype(np.float32)
+        if a.subpixel and (frx[i] > 0.01 or fry[i] > 0.01):
+            M = np.float32([[1, 0, frx[i]], [0, 1, fry[i]]])
+            wp = cv2.warpAffine(cv2.merge([img, fe_i, ones]), M, (sw + 1, sh + 1), flags=cv2.INTER_CUBIC,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            return wp[..., 0] / np.maximum(wp[..., 2], 0.05), np.maximum(wp[..., 1], 0), sh + 1, sw + 1
+        return img, fe_i, sh, sw
+
+    # the pictures of a strip are prepared in parallel (reading, brightness model, aligned before content ...: OpenCV /
+    # numpy release Python's lock), the next strip's already while this one is added up; a picture reaching into the
+    # next strip is kept for it instead of being prepared twice. Adding up stays in the old order (identical result).
+    def in_strip(y0_):
+        y1_ = min(wy1, y0_ + strip)
+        return [int(i) for i in np.nonzero((iy < y1_) & (iy + sh + 1 > y0_) & (ix < wx1) & (ix + sw + 1 > wx0))[0]]
+
+    from concurrent.futures import ThreadPoolExecutor
+    ready = {}
+    starts = list(range(wy0, wy1, strip))
+    cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)   # one picture per thread: OpenCV's own threads on top would only compete for the cores
+    try:
+        with ThreadPoolExecutor(n_workers()) as pool:
+            def request(idx):
+                for i in idx:
+                    if i not in ready:
+                        ready[i] = pool.submit(prepare, i)
+
+            if starts:
+                request(in_strip(starts[0]))
+            for k, y0 in enumerate(starts):
+                y1 = min(wy1, y0 + strip)
+                idx = in_strip(y0)
+                nxt = in_strip(starts[k + 1]) if k + 1 < len(starts) else []
+                request(idx)
+                request(nxt)
+                acc = np.zeros((y1 - y0, out_w), np.float32)
+                wsum = np.zeros_like(acc)
+                for i in idx:
+                    tile, wgt, th_, tw_ = ready[i].result()
+                    ty0, ty1 = max(y0, iy[i]), min(y1, iy[i] + th_)
+                    tx0, tx1 = max(wx0, ix[i]), min(wx1, ix[i] + tw_)
+                    if ty1 <= ty0 or tx1 <= tx0:
+                        continue
+                    t = tile[ty0 - iy[i]:ty1 - iy[i], tx0 - ix[i]:tx1 - ix[i]]
+                    w = wgt[ty0 - iy[i]:ty1 - iy[i], tx0 - ix[i]:tx1 - ix[i]]
+                    sl = (slice(ty0 - y0, ty1 - y0), slice(tx0 - wx0, tx1 - wx0))
+                    if a.blend == "max":
+                        acc[sl] = np.maximum(acc[sl], t)
+                        wsum[sl] = 1
+                    else:
+                        acc[sl] += t * w
+                        wsum[sl] += w
+                keep = set(nxt)
+                for i in idx:
+                    if i not in keep:
+                        ready.pop(i, None)          # done with this picture: free its memory
+                res = np.where(wsum > 0, acc / np.maximum(wsum, 1e-30), 0)
+                if contrast is not None:
+                    res = np.where(wsum > 0, (res - contrast[0]) / (contrast[1] - contrast[0]), 0)
+                mm[y0 - wy0:y1 - wy0] = np.clip(res * 255, 0, 255).astype(np.uint8)
+                print(f"  rendered {y1 - wy0}/{out_h}", end="\r", flush=True)
+    finally:
+        cv2.setNumThreads(cv_threads)
     mm.flush()
     print()
     return mm, ix - wx0, iy - wy0, sw, sh, (wx0, wy0)
@@ -1306,10 +1340,10 @@ def finalize_tiff(path, shape, tile=512, crop=None, um_per_px=None):
     big = levels[0].nbytes >= 3.5e9
     with tifffile.TiffWriter(str(path), bigtiff=big) as tif:
         tif.write(levels[0], tile=(tile, tile), compression="zlib", photometric="minisblack",
-                  subifds=len(levels) - 1, metadata=None)
+                  subifds=len(levels) - 1, metadata=None, maxworkers=n_workers())
         for lv in levels[1:]:
             tif.write(lv, tile=(tile, tile), compression="zlib", photometric="minisblack",
-                      subfiletype=1, metadata=None)
+                      subfiletype=1, metadata=None, maxworkers=n_workers())
     write_view_cache(path, levels[1:])
     if um_per_px:
         write_info(path, um_per_px)

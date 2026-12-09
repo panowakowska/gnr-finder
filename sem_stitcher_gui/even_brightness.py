@@ -120,20 +120,27 @@ def read_all(pics, verbose=True):
         if "noise2" in z:
             th, no, cp, rp = list(z["thumbs"]), list(z["noise2"]), list(z["colp"]), list(z["rowp"])
     t0 = time.time()
-    for n, p in enumerate(pics.paths):
-        if n < len(no):
-            continue
+
+    def measure(p):
         im = ss.load_gray(p)
         H, W = im.shape
-        th.append(cv2.resize(im, (W // K, H // K), interpolation=cv2.INTER_AREA))
-        no.append(_noise(im))
-        cp.append(np.median(im[::2], axis=0))
-        rp.append(np.median(im[:, ::2], axis=1))
-        if (n + 1) % 50 == 0:
-            np.savez(part, thumbs=np.array(th, np.float32), noise2=np.array(no, np.float32),
-                     colp=np.array(cp, np.float32), rowp=np.array(rp, np.float32))
-            if verbose:
-                print(f"  even brightness: read {n + 1}/{N} pictures ({time.time() - t0:.0f} s)", flush=True)
+        return (cv2.resize(im, (W // K, H // K), interpolation=cv2.INTER_AREA), _noise(im),
+                np.median(im[::2], axis=0), np.median(im[:, ::2], axis=1))
+
+    # pictures are measured in parallel (reading, medians and percentiles release Python's lock), in blocks of 50 so
+    # that the partial cache is saved exactly as before
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(ss.n_workers()) as ex:
+        for b0 in range(len(no) - len(no) % 50, N, 50):
+            todo = list(range(max(b0, len(no)), min(N, b0 + 50)))
+            for r in ex.map(measure, [pics.paths[n] for n in todo]):
+                th.append(r[0]); no.append(r[1]); cp.append(r[2]); rp.append(r[3])
+            n = todo[-1] if todo else b0
+            if (n + 1) % 50 == 0:
+                np.savez(part, thumbs=np.array(th, np.float32), noise2=np.array(no, np.float32),
+                         colp=np.array(cp, np.float32), rowp=np.array(rp, np.float32))
+                if verbose:
+                    print(f"  even brightness: read {n + 1}/{N} pictures ({time.time() - t0:.0f} s)", flush=True)
     th, no, cp, rp = (np.array(x, np.float32) for x in (th, no, cp, rp))
     np.savez_compressed(cf, thumbs=th, noise2=no, colp=cp, rowp=rp)
     if part.exists():

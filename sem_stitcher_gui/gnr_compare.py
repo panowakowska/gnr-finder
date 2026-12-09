@@ -58,17 +58,34 @@ class LRU(OrderedDict):
         self.n, self.fn = n, fn
         import threading
         self.lock = threading.Lock()
+        self.busy = {}          # key -> [event, value]: being computed by another thread
 
     def get_(self, k):
+        import threading
         with self.lock:
             if k in self:
                 self.move_to_end(k)
                 return self[k]
-        v = self.fn(k)
-        with self.lock:
-            self[k] = v
-            while len(self) > self.n:
-                self.popitem(last=False)
+            job = self.busy.get(k)
+            mine = job is None
+            if mine:
+                job = self.busy[k] = [threading.Event(), None]
+        if not mine:            # another thread computes it right now: wait for its result instead of computing it twice
+            job[0].wait()
+            if job[1] is not None:
+                return job[1][0]
+            return self.get_(k)     # that computation failed: try again here (raises the error here)
+        try:
+            v = self.fn(k)
+            job[1] = (v,)
+        finally:
+            with self.lock:
+                if job[1] is not None:
+                    self[k] = v
+                    while len(self) > self.n:
+                        self.popitem(last=False)
+                del self.busy[k]
+            job[0].set()
         return v
 
 
@@ -114,6 +131,11 @@ class Map:
         self.cache = LRU(2 * self.cols + 6, self._load)
         # hBN flake mask of every picture, computed on the native picture (its own edge shading stays outside)
         self.fcache = LRU(3 * self.cols + 8, lambda i: flake_mask(self.load(i), self.pix, texture=True))
+        # edge maps (edge_map) of a picture, used by the before/after alignment of every after picture it overlaps
+        self.ecache = LRU(24, lambda key: edge_map(self.load(key[0]), key[1]))
+
+    def edges(self, i, s):
+        return self.ecache.get_((i, s))
 
     def flakes(self, i):
         return self.fcache.get_(i)
@@ -617,7 +639,7 @@ class PairEdges:
 
     def b_edges(self, s, M):
         if s not in self._b:
-            self._b[s] = edge_map(self.B.load(self.j), s)
+            self._b[s] = self.B.edges(self.j, s)
         return warp(self._b[s], M, self.shape, M[0, 0])
 
     def rect(self, corr):
@@ -1069,8 +1091,33 @@ def local_shift(a_hp, b_hp, b_w, c, max_px):
     return float(dx), float(dy)
 
 
-def detect_tile(A, B, i, js, corr, bank, args, alpha_ref):
-    """Candidates in after-picture i (picture pixel coordinates) + the alpha (contrast ratio) used."""
+def persistence(alpha, pend):
+    """Fraction of a line's after-strength already present in the before map (see detect_tile)."""
+    nr, dz, za_mean = pend
+    before = float(np.mean(alpha * nr * dz))
+    return max(before, 0.0) / za_mean
+
+
+def finish_candidates(cands, alpha, args):
+    """Second half of detect_tile(..., defer=True): the 'already there' test with the contrast ratio alpha."""
+    out = []
+    for c in cands:
+        pend = c.pop("_pend", None)
+        if pend is not None:
+            persist = persistence(alpha, pend)
+            if persist > args.max_persistence:
+                continue                               # the line was already there
+            c["persist"] = persist
+            c["mean"] = c["after_sigma"] * (1 - min(persist, 1.0) if persist == persist else 1.0)
+        out.append(c)
+    return out
+
+
+def detect_tile(A, B, i, js, corr, bank, args, alpha_ref, defer=False):
+    """Candidates in after-picture i (picture pixel coordinates) + the alpha (contrast ratio) used.
+    defer=True: the picture's own alpha is returned as before, but candidates whose 'already there' test needs alpha
+    are returned with that test still open ("_pend"): finish_candidates(cands, alpha) completes them. Every other test
+    does not depend on alpha, so the result is the same as detect_tile(..., alpha_ref=alpha)."""
     a_img = A.load(i)
     H, W = a_img.shape
     border = int(2.5 * args.sigma_l_px) + 4
@@ -1252,10 +1299,13 @@ def detect_tile(A, B, i, js, corr, bank, args, alpha_ref):
             by0, by1 = max(0, int(c["cy"] + sy) - 64), min(H, int(c["cy"] + sy) + 64)
             loc = ZBsel[by0:by1, bx0:bx1][vb[by0:by1, bx0:bx1]]
             floor = float(np.median(loc)) if loc.size > 200 else 1.5
-            before = float(np.mean(alpha * nratio[yb, xb][m] * (ZBsel[yb, xb][m] - floor)))
-            persist = max(before, 0.0) / float(np.mean(za[m]))
-            if persist > args.max_persistence:
-                continue                               # the line was already there
+            pend = (nratio[yb, xb][m], ZBsel[yb, xb][m] - floor, float(np.mean(za[m])))
+            if defer and used_alpha is None:
+                persist = None                         # needs alpha_ref: decided by finish_candidates
+            else:
+                persist = persistence(alpha, pend)
+                if persist > args.max_persistence:
+                    continue                           # the line was already there
             # ... or it is clearly visible in the before map, even if much fainter there (the before map may be
             # less sharp / noisier, so a thin line keeps only a small part of its after-strength): significance of
             # the before response averaged along the line, against the local before noise
@@ -1281,9 +1331,12 @@ def detect_tile(A, B, i, js, corr, bank, args, alpha_ref):
             if not args.keep_unchecked:
                 continue
             persist = float("nan")
-        c["persist"] = persist
         c["after_sigma"] = float(za.mean())
-        c["mean"] = c["after_sigma"] * (1 - min(persist, 1.0) if persist == persist else 1.0)
+        if persist is None:
+            c["_pend"] = pend
+        else:
+            c["persist"] = persist
+            c["mean"] = c["after_sigma"] * (1 - min(persist, 1.0) if persist == persist else 1.0)
         c["before_cover"] = cover
         c["checked"] = bool(checked)
         c["in_flake"] = in_flake
@@ -1369,9 +1422,9 @@ def render_before_aligned(A, B, pairs_of, corr_of, out, args):
     s = mos["scale"]
     ra = argparse.Namespace(scale=s, blend="feather", trim_um=1.0, pixel_um=A.pix, blend_power=None, fov_um=A.W * A.pix,
                             step_um=A.info.get("step_um", 200.0), step_y_um=A.info.get("step_y_um", A.info.get("step_um", 200.0)), seam_um=2.0, subpixel=False)
-    cache = LRU(2 * A.cols + 4, lambda i: compose_before(A, i, B, pairs_of[i], corr_of[i], (A.H, A.W)))
     tif = out / "before_aligned.tif"
-    mm, *_ = ss.render(A.paths, A.P[:, 0], A.P[:, 1], A.W, A.H, ra, tif, None, None, None, None, loader=cache.get_)
+    mm, *_ = ss.render(A.paths, A.P[:, 0], A.P[:, 1], A.W, A.H, ra, tif, None, None, None, None,
+                       loader=lambda i: compose_before(A, i, B, pairs_of[i], corr_of[i], (A.H, A.W)))
     full_shape = mm.shape
     del mm
     crop = (cx0, cy0, cx0 + mw, cy0 + mh) if (cx0, cy0) != (0, 0) or full_shape != (mh, mw) else None
@@ -1644,9 +1697,10 @@ def _worker_init(before, after, argd, sigma_w):
     a = argparse.Namespace(**argd)
     B = Map(before, "before map")
     A = Map(after, "after map")
-    for M_ in (A, B):          # small caches: each process only sees its own row of pictures
-        M_.cache = LRU(12, M_._load)
-        M_.fcache = LRU(12, (lambda m: (lambda i: flake_mask(m.load(i), m.pix, texture=True)))(M_))
+    for M_ in (A, B):          # small caches: each process works on a small block of neighbouring pictures at a time
+        M_.cache = LRU(12 if M_ is A else BLOCK_BEFORE, M_._load)
+        M_.fcache = LRU(12 if M_ is A else BLOCK_BEFORE, (lambda m: (lambda i: flake_mask(m.load(i), m.pix, texture=True)))(M_))
+        M_.ecache = LRU(2 if M_ is A else 16, (lambda m: (lambda key: edge_map(m.load(key[0]), key[1])))(M_))
     _WK.update(A=A, B=B, args=a, bank=LineBank(sigma_w, a.sigma_l_px))
 
 
@@ -1656,6 +1710,30 @@ def _worker_job(job):
     a.pair_fix = {}
     c, al = detect_tile(_WK["A"], _WK["B"], i, js, corr, _WK["bank"], a, alpha)
     return c, al, dict(a.pair_fix)
+
+
+BLOCK = (2, 3)             # (columns, rows) of after pictures searched one after the other by one worker process
+BLOCK_BEFORE = 20          # before pictures such a block overlaps (kept in the process' cache)
+
+
+def _worker_block(jobs):
+    """Several neighbouring after pictures (deferred alpha test, see detect_tile): [(i, cands, alpha, pair fixes)]."""
+    a = _WK["args"]
+    out = []
+    for i, js, corr in jobs:
+        a.pair_fix = {}
+        c, al = detect_tile(_WK["A"], _WK["B"], i, js, corr, _WK["bank"], a, 1.0, defer=True)
+        out.append((i, c, al, dict(a.pair_fix)))
+    return out
+
+
+def blocks_of(tiles, cols, bw, bh):
+    """Pictures grouped into blocks of bw x bh neighbours (scan grid), blocks in reading order."""
+    g = {}
+    for i in tiles:
+        r, c = divmod(i, cols)
+        g.setdefault((r // bh, c // bw), []).append(i)
+    return [g[k] for k in sorted(g)]
 
 
 def free_memory_gb():
@@ -1820,9 +1898,6 @@ def main(argv=None):
     cands, alphas = [], []
     alpha_ref = [1.0]
 
-    def djob(i):
-        return detect_tile(A, B, i, pairs_of[i], corr_of[i], bank, args, alpha_ref[0])
-
     # pictures with the most structure first: they give the after/before contrast ratio used for the others
     def structure(i):
         x = cv2.resize(ss.load_gray(A.paths[i]), None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
@@ -1835,35 +1910,50 @@ def main(argv=None):
     fs = set(first)
     rest = [i for i in tiles if i not in fs]
     chunks = [first] + [rest[k:k + A.cols] for k in range(0, len(rest), A.cols)]
-    done = 0
     use_proc = args.workers > 1 and not getattr(args, "threads", False)
+    # every picture is searched without waiting for the others; the contrast ratio alpha is applied afterwards, in the
+    # order of `chunks`: a picture without enough shared ridges of its own gets the median alpha of all pictures in the
+    # chunks before its own (as when the chunks were searched one after the other)
+    found = {}
+    n_done = [0, 0]
+
+    def got(i, c, al, fixes):
+        found[i] = (c, al)
+        if fixes:
+            args.pair_fix.update(fixes)
+        n_done[0] += 1
+        n_done[1] += len(c)
+        if n_done[0] % A.cols == 0 or n_done[0] == len(tiles):
+            print(f"  searched {n_done[0]}/{len(tiles)} pictures, {n_done[1]} candidate pieces", flush=True)
+
     if use_proc:
-        from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures import ProcessPoolExecutor, as_completed
         argd = {k: v for k, v in vars(args).items() if k not in ("pair_fix", "debug_maps")}
-        ex = ProcessPoolExecutor(args.workers, initializer=_worker_init,
+        with ProcessPoolExecutor(args.workers, initializer=_worker_init,
                                  initargs=(str(Path(args.before).resolve()), str(Path(args.after).resolve()), argd,
-                                           bank.sigma_w))
+                                           bank.sigma_w)) as ex:
+            futs = [ex.submit(_worker_block, [(i, pairs_of[i], {j: corr_of[i][j] for j in pairs_of[i]}) for i in blk])
+                    for blk in blocks_of(tiles, A.cols, *BLOCK)]
+            for f in as_completed(futs):
+                for i, c, al, fixes in f.result():
+                    got(i, c, al, fixes)
     else:
-        ex = ThreadPoolExecutor(max(1, args.workers))
-    with ex:
-        for n, chunk in enumerate(chunks):
-            if use_proc:
-                jobs = [(i, pairs_of[i], {j: corr_of[i][j] for j in pairs_of[i]}, alpha_ref[0]) for i in chunk]
-                results = ex.map(_worker_job, jobs, chunksize=max(1, len(jobs) // (2 * args.workers)))
-            else:
-                results = list(ex.map(lambda i: (*djob(i), None), chunk))
-            for c, al, fixes in results:
-                cands += c
-                if al is not None:
-                    alphas.append(al)
-                if fixes:
-                    args.pair_fix.update(fixes)
-            if alphas:
-                alpha_ref[0] = float(np.median(alphas))
-            if n == 0:
-                print(f"  after/before contrast ratio of shared ridges: {alpha_ref[0]:.2f} (from {len(alphas)} pictures)")
-            done += len(chunk)
-            print(f"  searched {done}/{len(tiles)} pictures, {len(cands)} candidate pieces", flush=True)
+        def djob(i):
+            return detect_tile(A, B, i, pairs_of[i], corr_of[i], bank, args, 1.0, defer=True)
+
+        with ThreadPoolExecutor(max(1, args.workers)) as ex:   # neighbouring pictures at the same time: shared caches
+            for i, (c, al) in zip(tiles, ex.map(djob, tiles)):
+                got(i, c, al, None)
+    for n, chunk in enumerate(chunks):
+        for i in chunk:
+            c, al = found[i]
+            cands += finish_candidates(c, al if al is not None else alpha_ref[0], args)
+            if al is not None:
+                alphas.append(al)
+        if alphas:
+            alpha_ref[0] = float(np.median(alphas))
+        if n == 0:
+            print(f"  after/before contrast ratio of shared ridges: {alpha_ref[0]:.2f} (from {len(alphas)} pictures)")
     # every pair of a searched after picture is in pair_fix (shared shift); unchanged = kept at the whole-map placement
     n_kept = sum(1 for (i, j), c in args.pair_fix.items()
                  if c is not None and corr_of[i][j] is not None and np.hypot(*(np.asarray(c) - corr_of[i][j])) < 1e-3)
