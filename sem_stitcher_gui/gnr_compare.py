@@ -1761,17 +1761,34 @@ def free_memory_gb():
 
 def auto_workers():
     """As many pictures in parallel as there are cores (one left for the rest of the PC), but only as many as the free
-    memory allows (~0.6 GB each) - running out of memory makes everything much slower instead of faster."""
-    cores = max(1, (os.cpu_count() or 2) - 1)
+    memory allows (~0.75 GB per process) - running out of memory makes everything much slower instead of faster."""
+    return auto_parallel()[0]
+
+
+def auto_parallel():
+    """(pictures in parallel, use threads). Separate processes are fastest but each keeps its own copies of the
+    pictures (~0.75 GB per process); threads share one set (~1.6 GB) and need ~0.25 GB each. With little free memory
+    (e.g. other programs open) only 1-2 processes would fit, so threads are used then: several pictures at a time
+    instead of one. Same results either way."""
+    cores = max(1, min(12, (os.cpu_count() or 2) - 1))
     mem = free_memory_gb()
-    by_mem = 4 if mem is None else max(1, int((mem - 1.0) / 0.6))
-    return max(1, min(cores, by_mem, 12))
+    if mem is None:
+        return min(cores, 4), False
+    procs = max(1, int((mem - 1.0) / 0.75))
+    if procs >= cores:
+        return cores, False
+    threads = max(1, min(cores, int((mem - 1.6) / 0.25)))
+    if threads > procs:
+        print(f"  {mem:.1f} GB memory free: {threads} pictures in parallel in threads (processes: only {procs} would fit)")
+        return threads, True
+    return procs, False
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.workers <= 0:
-        args.workers = auto_workers()
+        args.workers, thr = auto_parallel()
+        args.threads = args.threads or thr
     if args.export:
         export(args)
         return
