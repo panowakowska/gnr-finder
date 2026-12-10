@@ -930,6 +930,9 @@ def get_gains(paths, px, py, W, H, a, out, flat_up, fresh):
     return G
 
 
+MIN_STRETCH = 1.2   # narrowest contrast stretch (in even-brightness units) for maps drawn with even brightness
+
+
 def get_contrast(paths, gains, flat_up, a, out, fresh):
     """Global linear contrast stretch (percentiles of a thumbnail sample) so the map uses the full 8-bit range."""
     f = out / "contrast.txt"
@@ -961,6 +964,11 @@ def get_contrast(paths, gains, flat_up, a, out, fresh):
     lo, hi = np.nanpercentile(np.concatenate(vals), a.contrast_pct)
     if not (np.isfinite(lo) and np.isfinite(hi)) or hi - lo < 1e-3:
         lo, hi = 0.0, 1.0
+    if gains is not None and hi - lo < MIN_STRETCH:
+        # a map with few bright features (Ch85 before: 0.92) was stretched much harder than the others (1.0-1.7):
+        # the background noise and the charging halos looked too contrasty. Widen to MIN_STRETCH around the middle.
+        c = (lo + hi) / 2
+        lo, hi = c - MIN_STRETCH / 2, c + MIN_STRETCH / 2
     f.write_text(f"{lo} {hi}")
     print(f"  contrast stretch: {lo:.3f} .. {hi:.3f} -> 0 .. 1")
     return float(lo), float(hi)

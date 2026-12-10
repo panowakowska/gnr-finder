@@ -149,6 +149,9 @@ def read_all(pics, verbose=True):
 
 
 # ------------------------------------------------------------------------------------------ the model
+GAIN_MAX = 1.3   # largest per-picture contrast factor (was 2.0 until 10 Dec 2026)
+
+
 def usable(th, colp, rowp):
     """Pictures the brightness model can learn from: not mostly black (their profile medians are > 0)."""
     ok = (np.median(colp, axis=1) > 0) & (np.median(rowp, axis=1) > 0) & \
@@ -286,7 +289,9 @@ def solve(pics, th, no, colp, rowp, verbose=True):
     S_t = cv2.resize(S, (w, h), interpolation=cv2.INTER_AREA)
     P = np.array([plane(t / S_t) for t in th])
     # each picture its own contrast factor (v1 smoothed it over 3 x 3 pictures: a single noisier picture stood out)
-    gain = np.clip(np.median(no[ok]) / np.maximum(no, 1e-6), 0.5, 2.0)
+    # (capped at GAIN_MAX: Ch85 before has pictures with 3-6x less noise than the rest; boosting them 2x made the map
+    # look harsh and patchy - "too much contrast")
+    gain = np.clip(np.median(no[ok]) / np.maximum(no, 1e-6), 1.0 / GAIN_MAX, GAIN_MAX)
     T = float(np.median(P[ok, 0]))
     G = np.stack([gain, T - gain * P[:, 0], -gain * P[:, 1], -gain * P[:, 2]], 1)
     C = np.array([apply_to(t, S_t, G[i]) for i, t in enumerate(th)])
