@@ -1689,6 +1689,8 @@ def build_parser():
     ap.add_argument("--keep-unchecked", action="store_true",
                     help="also report lines where the before map has no picture (cannot tell if they were there before)")
     ap.add_argument("--threads", action="store_true", help="search in threads instead of separate processes")
+    ap.add_argument("--processes", action="store_true",
+                    help="with automatic --workers: separate processes instead of threads (needs ~1.7 GB each)")
     ap.add_argument("--reuse-alignment", action="store_true", help="use alignment.csv from a previous run")
     ap.add_argument("--no-render", action="store_true", help="skip before_aligned.tif")
     ap.add_argument("--render-only", action="store_true",
@@ -1758,6 +1760,11 @@ def blocks_of(tiles, cols, bw, bh):
     return [g[k] for k in sorted(g)]
 
 
+FIRST_CHUNK = 16
+THREAD_BASE_GB = 1.6
+THREAD_GB = 0.25
+
+
 def free_memory_gb():
     """Available physical memory in GB (None if unknown)."""
     try:
@@ -1783,34 +1790,29 @@ def free_memory_gb():
 
 def auto_workers():
     """As many pictures in parallel as there are cores (one left for the rest of the PC), but only as many as the free
-    memory allows (~0.75 GB per process) - running out of memory makes everything much slower instead of faster."""
+    memory allows (~1.7 GB per process) - running out of memory makes everything much slower instead of faster."""
     return auto_parallel()[0]
 
 
 def auto_parallel():
-    """(pictures in parallel, use threads). Separate processes are fastest but each keeps its own copies of the
-    pictures (~0.75 GB per process); threads share one set (~1.6 GB) and need ~0.25 GB each. With little free memory
-    (e.g. other programs open) only 1-2 processes would fit, so threads are used then: several pictures at a time
-    instead of one. Same results either way."""
+    """(pictures in parallel, use threads). Threads share one set of pictures and caches (~1.6 GB plus ~0.25 GB per
+    picture in parallel); on the full Ch84 map they were faster than separate processes (search 1272 s vs 1667 s with 3
+    in parallel) and used far less memory (each process needs ~1.7 GB). So threads are used, as many as there are cores
+    (one left for the rest of the PC) and the free memory allows. Same results either way."""
     cores = max(1, min(12, (os.cpu_count() or 2) - 1))
     mem = free_memory_gb()
     if mem is None:
-        return min(cores, 4), False
-    procs = max(1, int((mem - 1.0) / 0.75))
-    if procs >= cores:
-        return cores, False
-    threads = max(1, min(cores, int((mem - 1.6) / 0.25)))
-    if threads > procs:
-        print(f"  {mem:.1f} GB memory free: {threads} pictures in parallel in threads (processes: only {procs} would fit)")
-        return threads, True
-    return procs, False
+        return min(cores, 4), True
+    n = max(1, min(cores, int((mem - THREAD_BASE_GB) / THREAD_GB)))
+    print(f"  {mem:.1f} GB memory free: {n} pictures in parallel")
+    return n, True
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.workers <= 0:
         args.workers, thr = auto_parallel()
-        args.threads = args.threads or thr
+        args.threads = (args.threads or thr) and not args.processes
     if args.export:
         export(args)
         return
@@ -1876,15 +1878,19 @@ def main(argv=None):
                   f"agreement after the solve: median {np.median(np.abs(res)):.2f} um")
         else:
             print("  WARNING: no picture pair could be aligned by content - using the marker positions only")
+
+        def _f(x):      # full precision: a re-run with --reuse-alignment must give exactly the same result
+            return repr(float(x))
+
         with open(align_csv, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["map", "picture", "before", "eA_x", "eA_y", "eB_x", "eB_y"])
             for i in range(A.N):
-                w.writerow(["after", i + 1, "", f"{eA[i, 0]:.4f}", f"{eA[i, 1]:.4f}", "", ""])
+                w.writerow(["after", i + 1, "", _f(eA[i, 0]), _f(eA[i, 1]), "", ""])
             for j in range(B.N):
-                w.writerow(["before", j + 1, "", "", "", f"{eB[j, 0]:.4f}", f"{eB[j, 1]:.4f}"])
+                w.writerow(["before", j + 1, "", "", "", _f(eB[j, 0]), _f(eB[j, 1])])
             for i, j, d, q in meas:     # direct measurements (um): picture pair, shift, quality
-                w.writerow(["pair", i + 1, j + 1, f"{d[0]:.4f}", f"{d[1]:.4f}", f"{q:.3f}", ""])
+                w.writerow(["pair", i + 1, j + 1, _f(d[0]), _f(d[1]), _f(q), ""])
     # placement of before picture j in after picture i: the direct measurement where the pair has structure,
     # else the smooth model (empty substrate - nothing to compare there anyway)
     corr_of = {i: {j: (eB[j] - eA[i]) / A.pix for j in pairs_of[i]} for i in range(A.N)}
@@ -1949,7 +1955,9 @@ def main(argv=None):
 
     with ThreadPoolExecutor(args.workers) as ex:
         st = list(ex.map(structure, tiles))
-    first = [tiles[k] for k in np.argsort(st)[::-1][:max(2 * args.workers, 16)]]
+    # always the 16 best pictures (as in all runs so far with up to 8 workers): the result must not depend on how many
+    # pictures run in parallel, which follows the free memory of the PC
+    first = [tiles[k] for k in np.argsort(st)[::-1][:FIRST_CHUNK]]
     fs = set(first)
     rest = [i for i in tiles if i not in fs]
     chunks = [first] + [rest[k:k + A.cols] for k in range(0, len(rest), A.cols)]
