@@ -149,6 +149,14 @@ def read_all(pics, verbose=True):
 
 
 # ------------------------------------------------------------------------------------------ the model
+def usable(th, colp, rowp):
+    """Pictures the brightness model can learn from: not mostly black (their profile medians are > 0)."""
+    ok = (np.median(colp, axis=1) > 0) & (np.median(rowp, axis=1) > 0) & \
+         (np.median(th.reshape(len(th), -1), axis=1) > 0)
+    ok &= np.isfinite(th.reshape(len(th), -1)).all(axis=1)
+    return ok if ok.sum() >= max(1, len(ok) // 2) else np.ones(len(ok), bool)
+
+
 def shading(th, colp, rowp):
     """Shading pattern common to all pictures, at full picture size (H x W), mean 1."""
     def prof(p, s):
@@ -266,13 +274,20 @@ def match_neighbours(pics, C, noise, nseg=4, prior=0.5, verbose=True):
 
 def solve(pics, th, no, colp, rowp, verbose=True):
     """flatfield (H x W) and per-picture [gain, offset, grad_x, grad_y]."""
-    S = shading(th, colp, rowp)
+    # pictures that are mostly black (beam off, dropout: e.g. Ch85 after 603/629, 50-70 % zeros) have a median of 0;
+    # dividing by it made the shading pattern NaN and with it every offset - the whole map came out black
+    ok = usable(th, colp, rowp)
+    if verbose and not ok.all():
+        bad = [int(k) + 1 for k in np.flatnonzero(~ok)]
+        print(f"  even brightness: {len(bad)} mostly black picture(s) left out of the brightness model: "
+              f"{', '.join(map(str, bad[:20]))}{' ...' if len(bad) > 20 else ''}", flush=True)
+    S = shading(th[ok], colp[ok], rowp[ok])
     h, w = th.shape[1:]
     S_t = cv2.resize(S, (w, h), interpolation=cv2.INTER_AREA)
     P = np.array([plane(t / S_t) for t in th])
     # each picture its own contrast factor (v1 smoothed it over 3 x 3 pictures: a single noisier picture stood out)
-    gain = np.clip(np.median(no) / np.maximum(no, 1e-6), 0.5, 2.0)
-    T = float(np.median(P[:, 0]))
+    gain = np.clip(np.median(no[ok]) / np.maximum(no, 1e-6), 0.5, 2.0)
+    T = float(np.median(P[ok, 0]))
     G = np.stack([gain, T - gain * P[:, 0], -gain * P[:, 1], -gain * P[:, 2]], 1)
     C = np.array([apply_to(t, S_t, G[i]) for i, t in enumerate(th)])
     corr, n_ov = match_neighbours(pics, C, no * gain, verbose=verbose)
@@ -454,7 +469,13 @@ def is_current(out):
     if not f.exists():
         return False
     try:
-        return int(json.loads(f.read_text()).get("version", 1)) >= VERSION
+        if int(json.loads(f.read_text()).get("version", 1)) < VERSION:
+            return False
+        # a model with NaN (made before mostly black pictures were left out) drew the whole map black: solve again
+        g = Path(out) / "tile_gains.csv"
+        if g.exists() and "nan" in g.read_text().lower():
+            return False
+        return True
     except (ValueError, OSError):
         return False
 
