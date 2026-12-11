@@ -102,6 +102,7 @@ class Map:
         if info.get("origin_um") is None:
             sys.exit(f"{name}: no markers were recognised in this map, so it cannot be put into chip coordinates.")
         self.pix, self.W, self.H = info["pixel_um"], info["width"], info["height"]
+        self.affine = np.array(info["picture_affine"], np.float64) if info.get("picture_affine") else None
         self.rows, self.cols = info["rows"], info["cols"]
         self.paths = [Path(info["folder"]) / n for n in info["files"]]
         missing = [p for p in self.paths[:3] if not p.exists()]
@@ -152,7 +153,10 @@ class Map:
             g = self.gains[i]
             img = img * g[0] + g[1] + g[2] * self._xs + g[3] * self._ys
         lo, hi = self.contrast
-        return ((img - lo) / (hi - lo)).astype(np.float32)   # display units: 0 = black, 1 = white
+        img = ((img - lo) / (hi - lo)).astype(np.float32)   # display units: 0 = black, 1 = white
+        # picture skew measured when the map was stitched (stitch_sem.estimate_picture_affine): the picture in the
+        # map's frame, so that before and after pictures differ by a shift only
+        return ss.correct_picture(img, self.affine) if self.affine is not None else img
 
     def load(self, i):
         return self.cache.get_(i)
