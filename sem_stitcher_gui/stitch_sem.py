@@ -183,6 +183,97 @@ def load_gray(path):
     return img.astype(np.float32) / scale
 
 
+# ------------------------------------------------------------- picture skew
+# The SEM pictures are slightly skewed / rotated against the stage and the chip (scan distortion, measured on Ch84 -
+# Ch88: up to ~0.6 deg, i.e. ~10 px at the picture corners; the chip lattice also sits at a different small angle on
+# every mount). Placing the pictures by translation only then cannot match the markers AND the overlaps at the same
+# time: markers come out doubled. PIC_AFFINE (2 x 2, raw picture px -> stitched frame px, about the picture centre) is
+# measured per map from the marker lattice (estimate_picture_affine) and applied to every picture before placing it.
+PIC_AFFINE = None
+
+
+def affine_matrix(A, W, H, shift=(0.0, 0.0)):
+    """cv2 2x3 matrix: picture of W x H px, corrected with the 2x2 matrix A about its centre, then shifted."""
+    A = np.asarray(A, np.float64)
+    c = np.array([(W - 1) / 2.0, (H - 1) / 2.0])
+    t = c - A @ c + np.asarray(shift, np.float64)
+    return np.float32(np.hstack([A, t[:, None]]))
+
+
+def correct_picture(img, A, border=cv2.BORDER_REPLICATE, flags=cv2.INTER_LINEAR):
+    """Picture in the stitched frame (geometry only; same size, the few px pushed over the border are dropped)."""
+    if A is None:
+        return img
+    H, W = img.shape[:2]
+    return cv2.warpAffine(img, affine_matrix(A, W, H), (W, H), flags=flags, borderMode=border)
+
+
+def correct_point(A, x, y, W, H):
+    if A is None:
+        return x, y
+    c = np.array([(W - 1) / 2.0, (H - 1) / 2.0])
+    q = np.asarray(A, np.float64) @ (np.array([x, y], np.float64) - c) + c
+    return float(q[0]), float(q[1])
+
+
+def load_geo(path):
+    """Picture for position measurements (marker search): raw picture corrected with PIC_AFFINE."""
+    return correct_picture(load_gray(path), PIC_AFFINE)
+
+
+def estimate_picture_affine(dets, pairs, rows, cols, W, H, pitch_px):
+    """PIC_AFFINE from the marker candidates (raw picture px) and the neighbour overlaps (raw px).
+    The 200 um marker lattice is square: the vector from a marker to its right neighbour must be (pitch, 0) and to the
+    one below (0, pitch). The right one is seen inside a single picture (or across a row neighbour), the one below
+    across one or two picture rows (offset of the pictures from their overlaps). A = pitch * [h v]^-1.
+    Returns (A or None, report)."""
+    P = float(pitch_px)
+    off = {(int(i), int(j)): np.array([dx, dy], np.float64) for i, j, dx, dy, q in pairs}
+    pts = {i: np.array([(cx, cy) for cx, cy, s in l], np.float64) for i, l in dets.items() if l}
+    hs, vs = [], []
+
+    def collect(i, j, d, target, out):
+        if i not in pts or j not in pts:
+            return
+        D = (d[None, None, :] + pts[j][None, :, :] - pts[i][:, None, :]).reshape(-1, 2)
+        ok = np.hypot(D[:, 0] - target[0], D[:, 1] - target[1]) < 0.04 * P
+        out.extend(D[ok])
+
+    for i in pts:
+        collect(i, i, np.zeros(2), (P, 0.0), hs)
+    N = rows * cols
+    for i in range(N):
+        if i % cols < cols - 1 and (i, i + 1) in off:
+            collect(i, i + 1, off[(i, i + 1)], (P, 0.0), hs)
+        j1, j2 = i + cols, i + 2 * cols
+        if (i, j1) in off:
+            collect(i, j1, off[(i, j1)], (0.0, P), vs)
+            if (j1, j2) in off:
+                collect(i, j2, off[(i, j1)] + off[(j1, j2)], (0.0, P), vs)
+    rep = {"h": len(hs), "v": len(vs)}
+    if len(hs) < 8 or len(vs) < 8:
+        return None, rep
+    hs, vs = np.array(hs), np.array(vs)
+    h, v = np.median(hs, 0), np.median(vs, 0)
+    # second pass: only the sightings close to the first estimate (wrong marker candidates are far off)
+    hs = hs[np.hypot(*(hs - h).T) < 6.0]
+    vs = vs[np.hypot(*(vs - v).T) < 6.0]
+    if len(hs) < 8 or len(vs) < 8:
+        return None, rep
+    h, v = np.median(hs, 0), np.median(vs, 0)
+    A = P * np.linalg.inv(np.column_stack([h, v]))
+    rep.update({"h_px": [round(float(x), 2) for x in h], "v_px": [round(float(x), 2) for x in v],
+                "h_used": len(hs), "v_used": len(vs)})
+    if np.abs(A - np.eye(2)).max() > 0.05:
+        rep["rejected"] = "implausibly large"
+        return None, rep
+    corner = np.abs((A - np.eye(2)) @ np.array([W / 2.0, H / 2.0])).max()
+    rep["corner_px"] = round(float(corner), 2)
+    if corner < 0.5:
+        return None, rep
+    return A, rep
+
+
 # 1/4-size copies of the pictures, made while they are read for the measuring pass anyway: the brightness model,
 # the contrast stretch and the overview rendering (scale 0.25) then need no second / third pass over the files
 SMALL_K = 4
@@ -386,7 +477,7 @@ def guided_markers(paths, idxs, tmpl_p, px, py, orgx, orgy, pitch_px, nm, W, H, 
     pad = int(tol + max(th, tw)) + 2
     new = {}
     for n, i in enumerate(idxs):
-        img = prep_match(load_gray(paths[i]), a)
+        img = prep_match(load_geo(paths[i]), a)
         padded = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
         valid = np.zeros_like(padded)
         valid[pad:pad + H, pad:pad + W] = 1
@@ -773,7 +864,7 @@ def stage_model_solve(N, nomx, nomy, pairs, dets, orgx0, orgy0, pitch_px, nm, a,
                         todo.append((mr, mc, cx, cy))
             if not todo:
                 return found
-            img = prep_match(load_gray(paths[i]), a)
+            img = prep_match(load_geo(paths[i]), a)
             padded = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
             valid = np.zeros_like(padded)
             valid[pad:pad + H, pad:pad + W] = 1
@@ -930,6 +1021,9 @@ def get_gains(paths, px, py, W, H, a, out, flat_up, fresh):
     return G
 
 
+MIN_STRETCH = 1.2   # narrowest contrast stretch (in even-brightness units) for maps drawn with even brightness
+
+
 def get_contrast(paths, gains, flat_up, a, out, fresh):
     """Global linear contrast stretch (percentiles of a thumbnail sample) so the map uses the full 8-bit range."""
     f = out / "contrast.txt"
@@ -961,6 +1055,11 @@ def get_contrast(paths, gains, flat_up, a, out, fresh):
     lo, hi = np.nanpercentile(np.concatenate(vals), a.contrast_pct)
     if not (np.isfinite(lo) and np.isfinite(hi)) or hi - lo < 1e-3:
         lo, hi = 0.0, 1.0
+    if gains is not None and hi - lo < MIN_STRETCH:
+        # a map with few bright features (Ch85 before: 0.92) was stretched much harder than the others (1.0-1.7):
+        # the background noise and the charging halos looked too contrasty. Widen to MIN_STRETCH around the middle.
+        c = (lo + hi) / 2
+        lo, hi = c - MIN_STRETCH / 2, c + MIN_STRETCH / 2
     f.write_text(f"{lo} {hi}")
     print(f"  contrast stretch: {lo:.3f} .. {hi:.3f} -> 0 .. 1")
     return float(lo), float(hi)
@@ -993,7 +1092,7 @@ def canvas_markers(paths, px, py, assigned, W, H, pitch_px, nm, a):
     acc, wsum = np.zeros((ch, cw), np.float32), np.zeros((ch, cw), np.float32)
     print(f"Stitching a {cw} x {ch} px overview for the marker search ...")
     for i, path in enumerate(paths):
-        img = cv2.resize(load_gray(path), (sw, sh), interpolation=cv2.INTER_AREA)
+        img = cv2.resize(load_geo(path), (sw, sh), interpolation=cv2.INTER_AREA)
         img = (img - img.mean()) / (img.std() + 1e-6)          # similar brightness in every picture
         fx, fy = (px[i] - px0) * sc, (py[i] - py0) * sc
         ix, iy = int(fx), int(fy)
@@ -1057,7 +1156,7 @@ def refine_markers_in_tiles(paths, new, tmpl_p, px, py, W, H, a, sc_c):
                 per_tile.setdefault(i, []).append((cx, cy))
     out = {}
     for i, lst in per_tile.items():
-        padded = cv2.copyMakeBorder(prep_match(load_gray(paths[i]), a), pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+        padded = cv2.copyMakeBorder(prep_match(load_geo(paths[i]), a), pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
         valid = np.zeros_like(padded)
         valid[pad:pad + H, pad:pad + W] = 1
         for cx, cy in lst:
@@ -1154,6 +1253,11 @@ def render(paths, px, py, W, H, a, out_tif, window=None, gains=None, flat_up=Non
             g_ = gains[i].astype(np.float32)
             img = img * g_[0] + g_[1] + g_[2] * xs_n[None, :] + g_[3] * ys_n[:, None]
         fe_i = fe if msk is None else (fe * np.clip(msk, 0, 1)).astype(np.float32)
+        if PIC_AFFINE is not None and loader is None:   # skew correction (+ sub-pixel placement)
+            M = affine_matrix(PIC_AFFINE, sw, sh, (frx[i], fry[i]) if a.subpixel else (0.0, 0.0))
+            wp = cv2.warpAffine(cv2.merge([img, fe_i, ones]), M, (sw + 1, sh + 1), flags=cv2.INTER_CUBIC,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            return wp[..., 0] / np.maximum(wp[..., 2], 0.05), np.maximum(wp[..., 1], 0), sh + 1, sw + 1
         if a.subpixel and (frx[i] > 0.01 or fry[i] > 0.01):
             M = np.float32([[1, 0, frx[i]], [0, 1, fry[i]]])
             wp = cv2.warpAffine(cv2.merge([img, fe_i, ones]), M, (sw + 1, sh + 1), flags=cv2.INTER_CUBIC,
@@ -1430,6 +1534,8 @@ def build_parser():
                     help="second, guided marker search: only in pictures without marker / in all pictures")
     ap.add_argument("--full-template", dest="cross_only", action="store_false",
                     help="match the whole template incl. the letters (default: only the cross, letters differ per marker)")
+    ap.add_argument("--no-skew-correction", dest="skew_correction", action="store_false",
+                    help="place the pictures as they are (no correction of the SEM picture skew; maps before 11 Dec 2026)")
     ap.add_argument("--no-calibrate", dest="calibrate", action="store_false",
                     help="keep the SEM pixel size (default: correct it on the 200 um marker pitch)")
     ap.add_argument("--guided-thr", type=float, default=0.35, help="relaxed threshold of the guided search")
@@ -1483,7 +1589,9 @@ def open_file(p):
 
 
 def main(argv=None):
+    global PIC_AFFINE
     a = build_parser().parse_args(argv)
+    PIC_AFFINE = None
     if a.make_view_cache:
         make_view_cache(a.make_view_cache)
         return
@@ -1598,6 +1706,8 @@ def main(argv=None):
         try:   # pixel size as calibrated by the stitching
             import json
             mi = json.loads((out / "map_info.json").read_text())
+            if mi.get("picture_affine"):
+                PIC_AFFINE = np.array(mi["picture_affine"], np.float64)
             if mi.get("stitch_version", 1) >= 2 and mi.get("pixel_um"):
                 a.pixel_um = float(mi["pixel_um"])
                 a.fov_um = a.pixel_um * W
@@ -1623,6 +1733,17 @@ def main(argv=None):
           f"{sum(1 for v in dets.values() if v)} / {N} pictures with a marker")
 
     tick("registration + marker detection")
+    if tmpl_p is not None and a.skew_correction:
+        A_pic, srep = estimate_picture_affine(dets, pairs, a.rows, a.cols, W, H, pitch_px)
+        if A_pic is not None:
+            PIC_AFFINE = A_pic
+            dets = {i: [(*correct_point(A_pic, cx, cy, W, H), s) for cx, cy, s in l] for i, l in dets.items()}
+            pairs = [(i, j, *(A_pic @ np.array([dx, dy], np.float64)), q) for i, j, dx, dy, q in pairs]
+            shear = np.degrees(np.arctan2(A_pic[1, 0], A_pic[0, 0]) - np.arctan2(-A_pic[0, 1], A_pic[1, 1]))
+            print(f"  picture skew corrected: {srep['corner_px']} px at the picture corners "
+                  f"(lattice seen {srep['h_used']} x across, {srep['v_used']} x down; shear {shear:.2f} deg)")
+        else:
+            print(f"  picture skew: no correction ({srep})")
     mr0, mc0 = idx_of(a.first_marker, a.label_order)
     orgx0, orgy0, ok = lattice_origin(dets, nomx, nomy, pitch_px, mr0, mc0, a.cols)
     if not ok:
@@ -1728,7 +1849,8 @@ def write_map_info(out, paths, px, py, assigned, W, H, pitch_px, a, crop):
         "folder": str(Path(a.folder).resolve()), "files": [p.name for p in paths], "rows": a.rows, "cols": a.cols,
         "pixel_um": a.pixel_um, "width": W, "height": H, "step_um": a.step_um, "step_y_um": a.step_y_um,
         "marker_rows": a.marker_rows, "marker_cols": a.marker_cols, "pitch_um": a.pitch_um,
-        "label_order": a.label_order, "origin_um": origin, "stitch_version": STITCH_VERSION, "n_anchored": len({t[0] for t in assigned}),
+        "label_order": a.label_order, "origin_um": origin,
+        "picture_affine": None if PIC_AFFINE is None else [[float(x) for x in r_] for r_ in PIC_AFFINE], "stitch_version": STITCH_VERSION, "n_anchored": len({t[0] for t in assigned}),
         "flatfield": bool(a.flatfield), "equalize": bool(a.equalize), "contrast": bool(a.contrast),
         "mosaic": {"scale": a.scale, "p_min": [float(px.min()), float(py.min())],
                    "crop": [int(crop[0]), int(crop[1])] if crop else [0, 0]},
