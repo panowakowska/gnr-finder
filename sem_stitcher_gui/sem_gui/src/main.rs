@@ -458,6 +458,16 @@ fn grid_from_stage(l: &[PathBuf]) -> Option<(u32, u32)> {
     let x1 = pos.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
     let cols = ((x1 - x0) / sx).round() as u32 + 1;
     let y_first = pos[0].1;
+    // The stage coordinates must run on through the whole map. If the SEM's stage origin changed during the
+    // scan (Ch87 before: rows 19 and 33 start somewhere else), the last picture lies outside the columns of the
+    // first rows or on the wrong side of the first row: then the stage cannot give the grid, and the
+    // number of pictures (Advanced: rows x columns) is used instead.
+    let row_dir = pos.windows(2).map(|w| w[1].1 - w[0].1).find(|d| d.abs() > 5.0 && d.abs() < 1000.0).unwrap_or(0.0);
+    let in_columns = last.0 > x0 - sx / 2.0 && last.0 < x1 + sx / 2.0;
+    let right_side = row_dir == 0.0 || (last.1 - y_first) * row_dir >= -sy / 2.0;
+    if !in_columns || !right_side {
+        return None;
+    }
     let rows = ((last.1 - y_first).abs() / sy).round() as u32 + 1;
     (cols >= 2 && rows >= 1 && cols <= 200 && rows <= 200).then_some((rows, cols))
 }
