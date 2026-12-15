@@ -8,7 +8,8 @@ Install
 
 What it does
   1 Maps      Choose the picture folder of the map BEFORE growth and the map AFTER growth (SEM pictures with the
-              AA ... ZZ markers; 26 x 39 or 26 x 26 pictures), and a results folder.
+              AA ... ZZ markers; 26 x 39 or 26 x 26 pictures). The results go by themselves to one folder per
+              chip in Documents\GNR Finder results (e.g. result_ch84); the same two maps open their results again.
   2 Run       "Find new GNRs": stitches both maps (only once - the stitched map is saved next to the pictures in
               "_gnr_finder_map" and reused), aligns them, and finds thin bright lines that are NEW after growth,
               inside hBN flakes. Lines already there before growth are dropped automatically.

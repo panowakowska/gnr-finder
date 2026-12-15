@@ -1704,7 +1704,62 @@ def build_parser():
     ap.add_argument("--export-which", choices=["gnr", "reviewed", "all"], default="gnr",
                     help="gnr = only lines marked as GNR; reviewed = GNR + unsure + not GNR; all = every candidate")
     ap.add_argument("--export-pictures", action="store_true", help="add a before/after crop and a locator picture per line")
+    ap.add_argument("--other-maps-ok", action="store_true",
+                    help="write into --out even if it holds the comparison of two other maps (their results are replaced)")
     return ap
+
+
+# ------------------------------------------------------------------ which maps a results folder belongs to
+MAPS_FILE = "maps.json"   # in --out: the before / after map folders this comparison belongs to (written first)
+
+
+def _norm(p):
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(p)))) if p else ""
+
+
+def _map_name(p):
+    """Picture-folder name of a map folder (<pictures>\\_gnr_finder_map -> <pictures>), lower case."""
+    q = Path(str(p).replace("\\", "/"))
+    if q.name.lower() == "_gnr_finder_map":
+        q = q.parent
+    return q.name.lower()
+
+
+def same_map(recorded, current):
+    """True if a recorded map folder is the current one. Same path; or, when the recorded folder no longer exists
+    (the folders were moved or the drive letter changed), the same picture-folder name."""
+    if not recorded or not current:
+        return not recorded and not current
+    if _norm(recorded) == _norm(current):
+        return True
+    return not Path(recorded).exists() and _map_name(recorded) == _map_name(current)
+
+
+def recorded_maps(out):
+    """(before, after) map folders recorded in a results folder (maps.json, else compare_info.json), or None."""
+    for name in (MAPS_FILE, "compare_info.json"):
+        try:
+            j = json.loads((Path(out) / name).read_text())
+            return j.get("before", ""), j.get("after", "")
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
+def check_results_folder(args):
+    """Refuse to overwrite the comparison of two other maps (on 10 Dec 2026 a Ch86 run went into the Ch84 results
+    folder: its candidates and alignment were replaced, but the Ch84 review.csv stayed -> mismatched decisions).
+    Then record which maps this folder belongs to, before anything else is written."""
+    out = Path(args.out)
+    rec = recorded_maps(out)
+    if rec and not args.other_maps_ok and not (same_map(rec[0], args.before) and same_map(rec[1], args.after)):
+        sys.exit(f"!! The results folder {out} holds the comparison of other maps:\n"
+                 f"     before: {rec[0]}\n     after:  {rec[1]}\n"
+                 "   Nothing was changed. Choose another results folder (GNR Finder picks one per chip by itself), "
+                 "or add --other-maps-ok to replace those results.")
+    out.mkdir(parents=True, exist_ok=True)
+    if not rec or not (out / MAPS_FILE).exists() or args.other_maps_ok:
+        (out / MAPS_FILE).write_text(json.dumps({"before": str(args.before), "after": str(args.after)}, indent=1))
 
 
 def parse_ranges(s, n):
@@ -1824,8 +1879,8 @@ def main(argv=None):
         args.reuse_alignment = True
         if not (Path(args.out) / "alignment.csv").exists():
             sys.exit("No alignment yet - run the comparison first.")
+    check_results_folder(args)
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     B = Map(args.before, "before map")
     A = Map(args.after, "after map")
     print(f"before: {B.N} pictures, {B.pix * 1000:.1f} nm/px ({B.paths[0].parent})")

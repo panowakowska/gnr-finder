@@ -23,7 +23,10 @@ struct Cfg {
     script: String,
     before: String,
     after: String,
+    /// results folder of the current pair of maps: chosen automatically (resolve_out), one per chip
     out: String,
+    /// where new results folders are made (result_<chip>); earlier results folders are also found elsewhere
+    results_root: String,
     template: String,
     scale_idx: usize,
     rows: u32, // used when the picture count is not a square number
@@ -126,13 +129,8 @@ impl Default for Cfg {
             before: String::new(),
             after: String::new(),
             // distributed copy (Python bundled): results in Documents, marker template next to the program
-            out: if bundled_python().is_some() {
-                std::env::var("USERPROFILE")
-                    .map(|h| Path::new(&h).join("Documents").join("GNR Finder results").to_string_lossy().to_string())
-                    .unwrap_or_else(|_| b("comparison"))
-            } else {
-                b("comparison")
-            },
+            out: String::new(),
+            results_root: default_results_root(&base),
             template: {
                 let t = std::env::current_exe().ok().map(|e| e.with_file_name("marker_template.png"));
                 match t {
@@ -173,7 +171,9 @@ fn settings_file() -> PathBuf {
 impl Cfg {
     fn load() -> Self {
         let mut c = Cfg::default();
+        let mut root_saved = false;
         if let Ok(t) = std::fs::read_to_string(settings_file()) {
+            root_saved = t.lines().any(|l| l.starts_with("results_root=") && l.len() > "results_root=".len());
             for l in t.lines() {
                 let Some((k, v)) = l.split_once('=') else { continue };
                 let v = v.trim();
@@ -184,6 +184,7 @@ impl Cfg {
                     "before" => c.before = v.into(),
                     "after" => c.after = v.into(),
                     "out" => c.out = v.into(),
+                    "results_root" => c.results_root = v.into(),
                     "template" => c.template = v.into(),
                     "scale_idx" => c.scale_idx = v.parse().unwrap_or(0).min(2),
                     "rows2" => c.rows = v.parse().unwrap_or(c.rows), // "rows" (26 x 26 era) is ignored
@@ -226,6 +227,18 @@ impl Cfg {
                 c.python = p;
             }
         }
+        // settings of before Dec 2026 had only "out" (chosen by hand, e.g. ...\result_ch88): new results folders go
+        // next to it, as before
+        if !root_saved && !c.out.trim().is_empty() {
+            let out = Path::new(c.out.trim());
+            if ["GNR Finder results", "comparison"].iter().any(|n| folder_name(&c.out).eq_ignore_ascii_case(n)) {
+                // the old default results folder: new results folders go inside it (its own results are still found)
+                c.results_root = out.to_string_lossy().into();
+            } else if let Some(p) = out.parent().filter(|p| !p.as_os_str().is_empty() && p.is_dir()) {
+                c.results_root = p.to_string_lossy().into();
+            }
+        }
+        c.resolve_out();
         // marker template next to the scripts (distribution) if the configured one is missing
         if !Path::new(&c.template).is_file() {
             let t = Path::new(&c.script).with_file_name("marker_template.png");
@@ -238,8 +251,8 @@ impl Cfg {
     fn save(&self) {
         let b = |x: bool| if x { "1" } else { "0" };
         let t = format!(
-            "python={}\nscript={}\nbefore={}\nafter={}\nout={}\ntemplate={}\nscale_idx={}\nrows2={}\ncols2={}\nstep={}\nfov_override={}\nguided2={}\nseam={}\nmarker_thr={}\nflatfield={}\nno_crop={}\nmin_len3={}\nsens2={}\nline_w2={}\nmax_persist3={}\nmin_sig3={}\nmax_sig2={}\nleft_open={}\nright_open={}\nkeep_unchecked={}\nauto_next={}\ncrop_h={}\nshared={}\nauto_train={}\neven_brightness={}\n",
-            self.python, self.script, self.before, self.after, self.out, self.template, self.scale_idx, self.rows, self.cols, self.step,
+            "python={}\nscript={}\nbefore={}\nafter={}\nout={}\nresults_root={}\ntemplate={}\nscale_idx={}\nrows2={}\ncols2={}\nstep={}\nfov_override={}\nguided2={}\nseam={}\nmarker_thr={}\nflatfield={}\nno_crop={}\nmin_len3={}\nsens2={}\nline_w2={}\nmax_persist3={}\nmin_sig3={}\nmax_sig2={}\nleft_open={}\nright_open={}\nkeep_unchecked={}\nauto_next={}\ncrop_h={}\nshared={}\nauto_train={}\neven_brightness={}\n",
+            self.python, self.script, self.before, self.after, self.out, self.results_root, self.template, self.scale_idx, self.rows, self.cols, self.step,
             self.fov, self.guided, self.seam, self.thr, b(self.flatfield), b(self.no_crop), self.min_len, self.sens, self.line_w, self.max_persist, self.min_sig, self.max_sig,
             b(self.left_open),
             b(self.right_open),
@@ -268,6 +281,102 @@ impl Cfg {
     }
     fn cmp_out(&self) -> PathBuf {
         Path::new(&self.out).join("compare")
+    }
+    /// Choose the results folder for the current before / after maps, so that results of one chip never end up in
+    /// the folder of another (10 Dec 2026: a Ch86 search replaced the Ch84 candidates, the Ch84 decisions stayed):
+    /// 1. an existing results folder that belongs to these two maps (compare\maps.json / compare_info.json), also the
+    ///    ones made by hand before (result_ch84, result_even_brightness, ...): the latest one if there are several;
+    /// 2. else a new folder <results root>\result_<chip>, with " (2)", " (3)" ... if that name is taken by other maps.
+    /// Returns what happened, for the status line.
+    fn resolve_out(&mut self) -> Option<String> {
+        if self.before.trim().is_empty() && self.after.trim().is_empty() {
+            return None;
+        }
+        let old = self.out.clone();
+        let both = !self.before.trim().is_empty() && !self.after.trim().is_empty();
+        if both {
+            let mut found: Vec<(std::time::SystemTime, PathBuf)> = self
+                .results_search_dirs()
+                .into_iter()
+                .filter(|d| self.belongs_here(d) == Some(true))
+                .map(|d| (results_mtime(&d), d))
+                .collect();
+            // the folder in use stays (also when a copy of it exists elsewhere), else the latest one
+            if found.iter().any(|(_, d)| same_folder(&d.to_string_lossy(), &old)) {
+                return None;
+            }
+            found.sort();
+            if let Some((_, d)) = found.pop() {
+                self.out = d.to_string_lossy().into();
+                return (!same_folder(&old, &self.out)).then(|| format!("Earlier results of these maps opened: {}", self.out));
+            }
+        }
+        let name = results_name(&self.before, &self.after);
+        let root = Path::new(self.results_root.trim());
+        for n in 1..1000 {
+            let d = root.join(if n == 1 { name.clone() } else { format!("{name} ({n})") });
+            let free = !d.exists() || dir_is_empty(&d) || (both && self.belongs_here(&d) == Some(true));
+            // one map only (no comparison yet): any folder of that name made for the same picture folder
+            let free = free || (!both && self.belongs_here(&d).is_none() && !d.join("compare").exists());
+            if free {
+                self.out = d.to_string_lossy().into();
+                return (!same_folder(&old, &self.out)).then(|| format!("Results of these maps go to {}", self.out));
+            }
+        }
+        None
+    }
+    /// Some(true) if results folder d holds the comparison of the current before / after maps, Some(false) if of other
+    /// maps (or of unknown maps: results without a record), None if it has no comparison.
+    fn belongs_here(&self, d: &Path) -> Option<bool> {
+        let c = d.join("compare");
+        match recorded_maps(&c) {
+            Some((b, a)) => Some(
+                same_map(&b, &map_dir(&self.before, &d.to_string_lossy(), MapId::Before))
+                    && same_map(&a, &map_dir(&self.after, &d.to_string_lossy(), MapId::After)),
+            ),
+            None if c.join("candidates.csv").exists() || c.join("review.csv").exists() || c.join("alignment.csv").exists() => Some(false),
+            None => None,
+        }
+    }
+    /// Folders that may be results folders: in the results root, next to the program folder (laptop: result_ch84 ...
+    /// in "SEM stitch script"), next to the last used results folder, and that folder itself.
+    fn results_search_dirs(&self) -> Vec<PathBuf> {
+        let mut parents: Vec<PathBuf> = vec![PathBuf::from(self.results_root.trim())];
+        if let Some(b) = Path::new(&self.script).parent().and_then(|p| p.parent()) {
+            parents.push(b.to_path_buf());
+        }
+        if let Some(p) = Path::new(self.out.trim()).parent() {
+            parents.push(p.to_path_buf());
+        }
+        let mut v: Vec<PathBuf> = vec![];
+        if !self.out.trim().is_empty() {
+            v.push(PathBuf::from(self.out.trim()));
+        }
+        for p in parents.iter().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                v.extend(rd.flatten().map(|e| e.path()).filter(|d| d.join("compare").is_dir()));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|d| d.join("compare").is_dir() && seen.insert(d.to_string_lossy().to_lowercase()));
+        v
+    }
+    /// Record in the results folder which maps it belongs to (before anything is written there), so that it is found
+    /// again and never taken for other maps. gnr_compare.py writes the same file and refuses a folder of other maps.
+    fn stamp_out(&self) {
+        if self.before.trim().is_empty() || self.after.trim().is_empty() {
+            return;
+        }
+        let c = self.cmp_out();
+        if recorded_maps(&c).is_some() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&c);
+        let j = serde_json::json!({
+            "before": self.map_out(MapId::Before).to_string_lossy(),
+            "after": self.map_out(MapId::After).to_string_lossy(),
+        });
+        let _ = std::fs::write(c.join(MAPS_FILE), serde_json::to_string_pretty(&j).unwrap_or_default());
     }
     fn stitch_args(&self, m: MapId, info: &MapInfo, extra: &[String]) -> Vec<String> {
         let (rows, cols) = info.grid(self);
@@ -348,6 +457,76 @@ impl MapId {
 
 // ------------------------------------------------------------------ helpers
 const MAP_DIR: &str = "_gnr_finder_map";
+/// in <results>\compare: the before / after map folders this comparison belongs to
+const MAPS_FILE: &str = "maps.json";
+fn default_results_root(base: &Path) -> String {
+    // distributed copy (Python bundled): results in Documents; else next to the program folder, as result_ch84 etc.
+    if bundled_python().is_some() {
+        if let Ok(h) = std::env::var("USERPROFILE") {
+            return Path::new(&h).join("Documents").join("GNR Finder results").to_string_lossy().into();
+        }
+    }
+    base.to_string_lossy().into()
+}
+/// (before, after) map folders recorded in a compare folder: maps.json, else compare_info.json (older results).
+fn recorded_maps(c: &Path) -> Option<(String, String)> {
+    [MAPS_FILE, "compare_info.json"].iter().find_map(|n| {
+        let j = json(&c.join(n))?;
+        Some((j["before"].as_str().unwrap_or("").to_string(), j["after"].as_str().unwrap_or("").to_string()))
+    })
+}
+/// Picture-folder name of a map folder (<pictures>\_gnr_finder_map -> <pictures>), lower case.
+fn map_name(p: &str) -> String {
+    let p = Path::new(p.trim_end_matches(['\\', '/']));
+    let p = if p.file_name().map_or(false, |n| n.to_string_lossy().eq_ignore_ascii_case(MAP_DIR)) { p.parent().unwrap_or(p) } else { p };
+    p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+/// A recorded map folder is the current one: the same folder; or, if the recorded one does not exist any more (folders
+/// moved, other drive letter), the same picture-folder name. Same rule as same_map() in gnr_compare.py.
+fn same_map(recorded: &str, current: &Path) -> bool {
+    let cur = current.to_string_lossy();
+    if recorded.trim().is_empty() || cur.trim().is_empty() {
+        return recorded.trim().is_empty() && cur.trim().is_empty();
+    }
+    same_folder(recorded, &cur) || (!Path::new(recorded).exists() && map_name(recorded) == map_name(&cur))
+}
+fn folder_name(p: &str) -> String {
+    Path::new(p.trim().trim_end_matches(['\\', '/'])).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+/// Name of a new results folder: result_<chip>, the chip being the common start of the two picture-folder names up to
+/// a separator (Ch84_lineinteg8 + Ch84_after_li8 -> result_ch84). Without one: result_<before> vs <after>.
+fn results_name(before: &str, after: &str) -> String {
+    let (b, a) = (folder_name(before), folder_name(after));
+    let name = if b.is_empty() || a.is_empty() {
+        if b.is_empty() { a } else { b }
+    } else {
+        let (bc, ac): (Vec<char>, Vec<char>) = (b.chars().collect(), a.chars().collect());
+        let mut n = bc.iter().zip(&ac).take_while(|(x, y)| x.to_lowercase().eq(y.to_lowercase())).count();
+        // the common part must end where a word ends in both names (not "Ch8" of Ch84 / Ch86)
+        let ends = |v: &Vec<char>, i: usize| i >= v.len() || !v[i].is_alphanumeric();
+        while n > 0 && !(ends(&bc, n) && ends(&ac, n)) {
+            n -= 1;
+        }
+        let chip: String = bc[..n].iter().collect::<String>().trim_end_matches(|c: char| !c.is_alphanumeric()).to_string();
+        if chip.chars().count() >= 2 && chip.chars().any(|c| c.is_ascii_digit()) {
+            chip.to_lowercase()
+        } else {
+            format!("{b} vs {a}")
+        }
+    };
+    let clean: String = name.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
+    format!("result_{}", clean.trim().trim_end_matches('.'))
+}
+fn dir_is_empty(d: &Path) -> bool {
+    std::fs::read_dir(d).map_or(false, |mut r| r.next().is_none())
+}
+/// When a results folder was last worked on (decisions, else the search).
+fn results_mtime(d: &Path) -> std::time::SystemTime {
+    ["review.csv", "candidates.csv", MAPS_FILE, "compare_info.json"]
+        .iter()
+        .find_map(|n| std::fs::metadata(d.join("compare").join(n)).and_then(|m| m.modified()).ok())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
 const STITCH_VERSION: u64 = 2;
 fn map_dir(folder: &str, out: &str, m: MapId) -> PathBuf {
     let f = Path::new(folder.trim());
@@ -1707,6 +1886,7 @@ impl App {
             self.update_visible();
         }
         let _ = std::fs::create_dir_all(&self.cfg.out);
+        self.cfg.stamp_out();
         self.log.push(format!("> python {}", args.join(" ")));
         self.viewer.building_cache = matches!(step, Step::ViewCache(_));
         match spawn_job(&self.cfg.python, args, step.clone()) {
@@ -1970,6 +2150,8 @@ impl App {
 
     fn side(&mut self, ui: &mut Ui) {
         let busy = self.job.is_some();
+        let mut open_earlier = false;
+        let mut root_changed = false;
         let ctx = ui.ctx().clone();
         let s0 = Self::map_summary(&self.maps[0], &self.cfg);
         let s1 = Self::map_summary(&self.maps[1], &self.cfg);
@@ -1989,10 +2171,31 @@ impl App {
                      another map. Keep that sub-folder with the pictures.",
                 );
                 ui.add_space(8.0);
-                ui.label(RichText::new("Results folder").family(theme::sb()).color(theme::TEXT));
-                ch |= Self::path_row(ui, &mut self.cfg.out, true, &[], "comparison results are saved here");
-                theme::help(ui, "GNR candidates and your GNR / not-GNR decisions. Choose an earlier results folder to open that comparison again.");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Results folder").family(theme::sb()).color(theme::TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(Button::new("Open earlier results").rounding(6.0))
+                            .on_hover_text("Choose a results folder (e.g. result_ch84): its two maps are set and its comparison opens")
+                            .clicked()
+                        {
+                            open_earlier = true;
+                        }
+                    });
+                });
+                let shown = if self.cfg.out.trim().is_empty() { "chosen by itself when the maps are set".to_string() } else { self.cfg.out.clone() };
+                ui.label(RichText::new(shown).color(theme::TEXT).size(12.5));
+                theme::help(
+                    ui,
+                    "Chosen by itself from the two maps: one folder per chip (result_ch84, ...), so the results of one chip \
+                     never overwrite another. Earlier results of the same two maps open again by themselves. New folders \
+                     are made in the folder under Advanced > Paths.",
+                );
                 if ch {
+                    if let Some(m) = self.cfg.resolve_out() {
+                        self.say(&m, false);
+                    }
+                    self.cfg.save();
                     self.refresh_maps();
                     self.reload_results(&ctx);
                 }
@@ -2213,6 +2416,10 @@ impl App {
                     Self::path_row(ui, &mut self.cfg.script, false, &["py"], "stitch_sem.py");
                     ui.label(theme::muted("Marker template"));
                     Self::path_row(ui, &mut self.cfg.template, false, &["png", "tif", "jpg"], "marker_template.png");
+                    ui.label(theme::muted("New results folders are made in"));
+                    if Self::path_row(ui, &mut self.cfg.results_root, true, &[], "folder for result_<chip> folders") {
+                        root_changed = true;
+                    }
                 });
             });
         });
@@ -2232,6 +2439,58 @@ impl App {
             theme::toggle(ui, &mut self.cfg.auto_train, "Learn automatically", theme::ACCENT)
                 .on_hover_text(format!("Retrain in the background after every {AUTO_TRAIN_EVERY} new decisions or corrected ends. The list keeps its order; click the ML column for the new order."));
         });
+        // not while a step runs: it writes into the current results folder
+        if open_earlier && self.job.is_none() {
+            self.open_earlier_results(&ctx);
+        }
+        if root_changed && self.job.is_none() {
+            if let Some(m) = self.cfg.resolve_out() {
+                self.say(&m, false);
+                self.reload_results(&ctx);
+            }
+            self.cfg.save();
+        }
+    }
+    /// Open an earlier comparison: its results folder sets the two maps (from compare\maps.json / compare_info.json).
+    fn open_earlier_results(&mut self, ctx: &Context) {
+        let mut d = rfd::FileDialog::new();
+        if let Some(p) = Path::new(self.cfg.out.trim()).parent().filter(|p| p.is_dir()) {
+            d = d.set_directory(p);
+        }
+        let Some(mut p) = d.pick_folder() else { return };
+        if recorded_maps(&p.join("compare")).is_none() && recorded_maps(&p).is_some() {
+            p = p.parent().map(|q| q.to_path_buf()).unwrap_or(p); // the compare folder itself was chosen
+        }
+        let Some((b, a)) = recorded_maps(&p.join("compare")) else {
+            return self.say("This folder has no comparison (no compare\\compare_info.json). Choose a results folder such as result_ch84.", true);
+        };
+        // picture folder of a map folder: map_info.json "folder", else the folder above _gnr_finder_map
+        let pictures = |m: &str| -> String {
+            json(&Path::new(m).join("map_info.json"))
+                .and_then(|j| j["folder"].as_str().map(|s| s.to_string()))
+                .filter(|f| Path::new(f).is_dir())
+                .or_else(|| {
+                    let q = Path::new(m);
+                    q.file_name()
+                        .filter(|n| n.to_string_lossy().eq_ignore_ascii_case(MAP_DIR))
+                        .and_then(|_| q.parent())
+                        .filter(|f| f.is_dir())
+                        .map(|f| f.to_string_lossy().to_string())
+                })
+                .unwrap_or_default()
+        };
+        let (pb, pa) = (pictures(&b), pictures(&a));
+        if pb.is_empty() || pa.is_empty() {
+            let miss = if pb.is_empty() { &b } else { &a };
+            return self.say(&format!("The pictures of these results were not found ({miss}). Choose the two map folders above instead."), true);
+        }
+        self.cfg.before = pb;
+        self.cfg.after = pa;
+        self.cfg.out = p.to_string_lossy().into();
+        self.cfg.save();
+        self.refresh_maps();
+        self.reload_results(ctx);
+        self.say(&format!("Opened {}", self.cfg.out), false);
     }
 
     fn candidates_panel(&mut self, ui: &mut Ui) {
@@ -3204,4 +3463,82 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("GNR Finder", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod results_folder_tests {
+    use super::*;
+    #[test]
+    fn names() {
+        assert_eq!(results_name("/x/Ch84_lineinteg8", "/x/Ch84_after_li8"), "result_ch84");
+        assert_eq!(results_name("/x/Ch88_lineinteg8/", "/x/Ch88_after_li8"), "result_ch88");
+        assert_eq!(results_name("/x/Ch84_lineinteg8", "/x/Ch86_after_li8"), "result_Ch84_lineinteg8 vs Ch86_after_li8");
+        assert_eq!(results_name("/x/before", "/x/after"), "result_before vs after");
+        assert_eq!(results_name("", "/x/Ch61_after"), "result_Ch61_after");
+        assert_eq!(results_name("/x/chip 61 before", "/x/chip 61 after"), "result_chip 61");
+    }
+    #[test]
+    fn maps() {
+        assert!(same_map("/nowhere/Ch84_lineinteg8/_gnr_finder_map", Path::new("/moved/Ch84_lineinteg8/_gnr_finder_map")));
+        assert!(!same_map("/nowhere/Ch84_lineinteg8/_gnr_finder_map", Path::new("/moved/Ch86_lineinteg8/_gnr_finder_map")));
+    }
+    fn mk(d: &Path, before: &str, after: &str, review: bool) {
+        std::fs::create_dir_all(d.join("compare")).unwrap();
+        let j = serde_json::json!({"before": before, "after": after});
+        std::fs::write(d.join("compare").join("compare_info.json"), j.to_string()).unwrap();
+        if review {
+            std::fs::write(d.join("compare").join("review.csv"), "x").unwrap();
+        }
+    }
+    #[test]
+    fn resolve() {
+        let t = std::env::temp_dir().join(format!("gnr_results_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let pics = t.join("pics");
+        for n in ["Ch84_lineinteg8", "Ch84_after_li8", "Ch86_lineinteg8", "Ch86_after_li8", "Ch61_lineinteg8", "Ch61_after_li8"] {
+            std::fs::create_dir_all(pics.join(n)).unwrap();
+        }
+        let m = |n: &str| pics.join(n).join(MAP_DIR).to_string_lossy().to_string();
+        let root = t.join("root");
+        // legacy layout: Ch84 results in result_even_brightness, a Ch86 run sitting in result_ch84 by mistake
+        mk(&root.join("result_even_brightness"), &m("Ch84_lineinteg8"), &m("Ch84_after_li8"), true);
+        mk(&root.join("result_ch84"), &m("Ch86_lineinteg8"), &m("Ch86_after_li8"), false);
+        let mut c = Cfg::default();
+        c.script = String::new();
+        c.results_root = root.to_string_lossy().into();
+        c.out = root.join("result_ch88").to_string_lossy().into(); // last used: another chip
+        c.before = pics.join("Ch84_lineinteg8").to_string_lossy().into();
+        c.after = pics.join("Ch84_after_li8").to_string_lossy().into();
+        c.resolve_out();
+        assert_eq!(Path::new(&c.out), root.join("result_even_brightness"));
+        // Ch86 is found in the misnamed folder
+        c.before = pics.join("Ch86_lineinteg8").to_string_lossy().into();
+        c.after = pics.join("Ch86_after_li8").to_string_lossy().into();
+        c.resolve_out();
+        assert_eq!(Path::new(&c.out), root.join("result_ch84"));
+        // a new chip gets its own folder
+        c.before = pics.join("Ch61_lineinteg8").to_string_lossy().into();
+        c.after = pics.join("Ch61_after_li8").to_string_lossy().into();
+        c.resolve_out();
+        assert_eq!(Path::new(&c.out), root.join("result_ch61"));
+        c.stamp_out();
+        assert!(root.join("result_ch61").join("compare").join(MAPS_FILE).exists());
+        // re-scanned Ch84 (new before folder, same chip name): result_ch84 is taken by Ch86 -> result_ch84 (2)
+        std::fs::create_dir_all(pics.join("Ch84_lineinteg9")).unwrap();
+        c.before = pics.join("Ch84_lineinteg9").to_string_lossy().into();
+        c.after = pics.join("Ch84_after_li8").to_string_lossy().into();
+        c.resolve_out();
+        assert_eq!(Path::new(&c.out), root.join("result_ch84 (2)"));
+        // the newest of two folders of the same maps wins
+        std::thread::sleep(Duration::from_millis(20));
+        mk(&root.join("result_copy"), &m("Ch84_lineinteg8"), &m("Ch84_after_li8"), true);
+        c.before = pics.join("Ch84_lineinteg8").to_string_lossy().into();
+        c.resolve_out();
+        assert_eq!(Path::new(&c.out), root.join("result_copy"));
+        // ... but the folder in use is kept while it belongs to these maps
+        c.out = root.join("result_even_brightness").to_string_lossy().into();
+        c.resolve_out();
+        assert_eq!(Path::new(&c.out), root.join("result_even_brightness"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
 }

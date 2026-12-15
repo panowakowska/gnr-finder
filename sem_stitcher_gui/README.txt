@@ -11,7 +11,8 @@ Files
   sem_gui\         source of the program (Rust)
 
 Use
-  1 Maps   choose the picture folder of the map BEFORE growth and of the map AFTER growth, and a results folder.
+  1 Maps   choose the picture folder of the map BEFORE growth and of the map AFTER growth. The results folder is
+           chosen by itself (see Results folder).
            The grid (26 x 26, 26 columns x 39 rows, ...) and the spacing of the rows are read from the stage
            positions in the SEM files; the pixel size too, then calibrated on the 200 um marker spacing.
            Default (if a file has no stage positions): 26 columns x 39 rows, rows 133.3 um apart;
@@ -30,8 +31,17 @@ Use
            it is compared with another map). Keep that sub-folder together with the pictures.
            "Stitch both again" (Single steps) throws the saved stitching away.
   Results folder
-           holds the comparison (candidates, crops, your GNR / not-GNR decisions in review.csv). Choose an earlier
-           results folder to open that comparison again.
+           holds the comparison (candidates, crops, your GNR / not-GNR decisions in review.csv). It is chosen by
+           itself from the two maps, one folder per chip, so one chip's search can never overwrite another chip's:
+           - earlier results of the same two maps are opened again (also folders made by hand before Dec 2026,
+             e.g. result_even_brightness for Ch84: each knows its maps from compare\compare_info.json);
+           - else a new folder result_<chip> is made: Ch84_lineinteg8 + Ch84_after_li8 -> result_ch84. If that name
+             already holds other maps: "result_ch84 (2)". New folders go to Advanced > Paths > "New results folders
+             are made in" (default: the folder that holds the last results folder, e.g. SEM stitch script).
+           compare\maps.json records the two maps of a folder. gnr_compare.py refuses to write into a folder of
+           other maps (--other-maps-ok overrides). "Open earlier results" (next to the folder name) opens any results
+           folder and sets its two maps. To keep an old search before searching again, copy the "compare" sub-folder
+           (e.g. to compare_old) inside the same results folder. Nothing is moved or renamed by the program.
 
   Review   right panel: list of new lines, best first. Click one (or Up/Down): the map zooms there and the panel shows
            a full-resolution crop  before | after | after with the line marked.
@@ -186,7 +196,7 @@ Even brightness and contrast - TEST (2 Dec 2026)
     Your 11 confirmed GNRs: line contrast / noise and width unchanged (within 2 %) for 10; #1007 (3.8 um, faint) has
     two almost equal ridge positions 0.13 um apart and its measurement flips with any slight tilt of the background.
   Try    drop the picture folder of a map onto "Even brightness - try.bat" (both maps of a comparison), then
-         re-render the maps in GNR Finder and search again into a NEW results folder; compare with the old search.
+         re-render the maps in GNR Finder and search again (copy the compare sub-folder first to keep the old search).
          _gnr_finder_map\even_brightness_preview.png shows a block of pictures now | even.
   Undo   "Even brightness - undo.bat" (previous tile_gains.csv / flatfield.npy / contrast.txt / map_info.json are kept
          in _gnr_finder_map\_previous_brightness\), then re-render.
